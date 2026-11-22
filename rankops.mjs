@@ -6,28 +6,30 @@
 //   {t:'c', at, key, name, avatar, v, paid}   观众贡献 v 分、其中送礼 paid（Boards.credit）
 //   {t:'s', at, board:[{id,name,score}], winner:{id,name}|null, streak}   一局结算的省份成绩（Boards.settle）
 //   {t:'m', at, gains:[{key,id,votes,paid,name,avatar}]}   一局结算的城市积分（Medals.settle）
+// 分数的量纲见 scale.mjs：一批条目带 batch.scale，服务器按它换算到自己的量纲再记（cleanOp 的 k）
 const num = (x, max) => { const n = Math.floor(Number(x)); return Number.isFinite(n) ? Math.max(0, Math.min(max, n)) : 0; };
 const str = (x, max) => String(x ?? '').slice(0, max);
-const MAX_V = 1e8; // 一笔最多算多少分（防坏数据）
+const MAX_V = 1e9, MAX_SCORE = 1e13; // 一笔最多算多少分、一个省一局最多多少分（防坏数据；按 ×10 之后的量纲）
 
-// 收到的 op 先过一遍：字段收成规定的类型和长度，认不得的丢掉
-export function cleanOp(o) {
+// 收到的 op 先过一遍：字段收成规定的类型和长度，认不得的丢掉。k = 分数要乘几倍才是本机的量纲（旧版 exe 报上来的 ×10）
+export function cleanOp(o, k = 1) {
+  const pts = (x, max) => num(Number(x) * k, max);
   if (!o || typeof o !== 'object') return null;
   const at = Number(o.at) || 0;
   if (o.t === 'c') {
-    const key = str(o.key, 128), v = num(o.v, MAX_V);
-    return key && v > 0 ? { t: 'c', at, key, name: str(o.name, 32), avatar: str(o.avatar, 512), v, paid: num(o.paid, MAX_V) } : null;
+    const key = str(o.key, 128), v = pts(o.v, MAX_V);
+    return key && v > 0 ? { t: 'c', at, key, name: str(o.name, 32), avatar: str(o.avatar, 512), v, paid: pts(o.paid, MAX_V) } : null;
   }
   if (o.t === 's') {
     if (!Array.isArray(o.board)) return null;
-    const board = o.board.slice(0, 64).map((x) => ({ id: str(x?.id, 32), name: str(x?.name, 16), score: num(x?.score, 1e12) })).filter((x) => x.id);
+    const board = o.board.slice(0, 64).map((x) => ({ id: str(x?.id, 32), name: str(x?.name, 16), score: pts(x?.score, MAX_SCORE) })).filter((x) => x.id);
     const winner = o.winner?.id ? { id: str(o.winner.id, 32), name: str(o.winner.name, 16) } : null;
     if (winner && !board.some((x) => x.id === winner.id && x.score > 0)) return null; // Boards.settle 只给有分的省建档
     return { t: 's', at, board, winner, streak: num(o.streak, 1e6) };
   }
   if (o.t === 'm') {
     if (!Array.isArray(o.gains)) return null;
-    const gains = o.gains.slice(0, 20000).map((g) => ({ key: str(g?.key, 128), id: str(g?.id, 32), votes: num(g?.votes, MAX_V), paid: num(g?.paid, MAX_V), name: str(g?.name, 32), avatar: str(g?.avatar, 512) })).filter((g) => g.key && g.id && g.votes > 0);
+    const gains = o.gains.slice(0, 20000).map((g) => ({ key: str(g?.key, 128), id: str(g?.id, 32), votes: pts(g?.votes, MAX_V), paid: pts(g?.paid, MAX_V), name: str(g?.name, 32), avatar: str(g?.avatar, 512) })).filter((g) => g.key && g.id && g.votes > 0);
     return { t: 'm', at, gains };
   }
   return null;

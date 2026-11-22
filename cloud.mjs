@@ -8,6 +8,9 @@
 //   直播间状态在内存里：实例数必须固定 1 个（最小=最大=1），否则推送和 exe 的长连接会落到不同实例。
 //   全网总榜（11-16）：各直播间 exe 报上来的跨局榜记在这里，存 MongoDB（抖音云组件，开通后平台注入 MONGO_ADDRESS / MONGO_USERNAME / MONGO_PASSWORD；
 //     也可以直接给 MONGO_URL）。没配数据库只记在内存里、重启就没了（日志开头有警告）。其余存档仍在 exe 里。
+//     RANK_MIGRATE=scale10：1.0.118 全部得分 ×10。库里还是旧量纲的数据时，本服务拒绝收报分 / 下发榜（日志每 10 秒提醒一次）；
+//       填了这一项就在启动时自己迁移（原文档先留底到 kv_pre_scale10 / medals_pre_scale10，再 ×10，写量纲标记），迁完自动恢复服务。
+//       迁过以后这一项留着也不会再迁（认库里的标记），可以删掉。
 import http from 'node:http';
 import { OpenHub, loadOpenConfig } from './open/hub.mjs';
 import { RankStore, MongoRankDB, MemoryRankDB, mongoUrlFromEnv } from './open/rankstore.mjs';
@@ -15,7 +18,7 @@ import { RankStore, MongoRankDB, MemoryRankDB, mongoUrlFromEnv } from './open/ra
 const port = +(process.env.PORT || 8000);
 const log = (s) => console.log(new Date().toISOString(), s);
 const mongoUrl = mongoUrlFromEnv();
-const rank = new RankStore({ db: mongoUrl ? new MongoRankDB({ url: mongoUrl, log }) : new MemoryRankDB(), log });
+const rank = new RankStore({ db: mongoUrl ? new MongoRankDB({ url: mongoUrl, log }) : new MemoryRankDB(), log, migrate: process.env.RANK_MIGRATE === 'scale10' });
 const hub = new OpenHub({ ...loadOpenConfig(''), log, rank });
 // 连数据库、读入总榜：连不上隔 10 秒再试（榜没读进来之前 /api/open/score 回错，exe 会留着批次重报；推送转发不受影响）
 (async function initRank() {

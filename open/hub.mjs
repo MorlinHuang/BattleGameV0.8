@@ -9,7 +9,7 @@
 //     → 本进程里订阅了这个直播间的游戏（网页版/本地开发）直接收到；
 //     → exe 用 GET /api/open/events?room=&ticket=&since=&boot= 长连接收（Server-Sent Events，断线带 since 续上，不丢不重）
 //       seq 只在本进程内有效：服务端重启后从 1 重数，exe 带的 boot 和本进程不同就从头补发缓存（否则旧 since 会把新消息全挡掉）
-//   礼物另外每分钟查一次「推送失败数据」补回来；收到 / 处理完的礼物按官方建议做履约上报。
+//   礼物另外每 15 秒查一次「推送失败数据」补回来（1.0.118：原来 60 秒，漏推的礼物最多晚一分钟才生效）；收到 / 处理完的礼物按官方建议做履约上报。
 //
 // 没配置 appid/AppSecret = 模拟模式：只有本地「演练」和测试脚本发来的模拟推送（格式、签名和官方一模一样，走同一条校验路径）。
 // 统一事件：{ seq, roomId, msgType, msgId, type:'chat'|'gift'|'like', user:{id,name,avatar}, content, giftId, magicGiftId, count, value, test, at, source }
@@ -18,10 +18,12 @@ import { EventEmitter } from 'node:events';
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { OpenApi, MSG_TYPES } from './api.mjs';
 import { pushSignature, verifyPush, selfTest } from './sign.mjs';
+import { SCALE } from '../scale.mjs';
 
 // live_follow：服务端推送文档没写这一类，但开放平台推送配置里有「直播间关注事件」，开任务时一起开（开不起来不影响其他四类）
 const TYPE = { live_comment: 'chat', live_gift: 'gift', live_like: 'like', live_fansclub: 'fansclub', live_follow: 'follow' };
 const SEEN_MAX = 20000, BUF_MAX = 600;
+const REFETCH_MS = 15e3; // 平台「推送失败数据」多久补拉一次
 export const DEV_PUSH_SECRET = 'foodpk-dev-push-secret'; // 只在模拟模式用；正式推送秘钥在配置文件里
 
 // 配置：文件（JSON：{appid, appSecret, pushSecret}）+ 环境变量 DOUYIN_APPID / DOUYIN_APP_SECRET / DOUYIN_PUSH_SECRET 覆盖。仓库里不放真值
@@ -54,6 +56,7 @@ export class OpenHub extends EventEmitter {
     this.boot = randomUUID().slice(0, 8); // 本进程的序号纪元
     this.acks = new Map(); // roomId → {1: [], 2: []}
     this.timer = setInterval(() => this.maintain(), 60e3).unref();
+    this.refetchTimer = setInterval(() => this.refetch(), REFETCH_MS).unref();
     this.ackTimer = setInterval(() => this.flushAcks(), 1000).unref();
   }
 
@@ -109,7 +112,8 @@ export class OpenHub extends EventEmitter {
     if (r.real) await Promise.all(MSG_TYPES.map((t) => this.api.stopTask(r.id, t).catch((e) => this.log(e.message))));
     for (const t of MSG_TYPES) r.tasks[t] = '已停止';
   }
-  summary(r) { return { roomId: r.id, anchor: r.anchor, tasks: { ...r.tasks }, real: r.real, ticket: this.ticket(r.id), boot: this.boot }; }
+  // scale：本服务端全网总榜的分数量纲（../scale.mjs）。exe 按它决定报分、取榜要不要换算；1.0.118 之前的服务端没有这一项
+  summary(r) { return { roomId: r.id, anchor: r.anchor, tasks: { ...r.tasks }, real: r.real, ticket: this.ticket(r.id), boot: this.boot, scale: SCALE }; }
 
   // 订阅一个直播间的事件：fn(event) 的返回值会带回给 ingest 的调用方（演练要知道计没计上）
   subscribe(roomId, fn) {
@@ -185,7 +189,7 @@ export class OpenHub extends EventEmitter {
     }
   }
 
-  // 每分钟：有人在收的正式直播间——推送任务不在运行就重开；礼物查一次推送失败数据补回来；半小时没动静的直播间清掉
+  // 每分钟：有人在收的正式直播间——推送任务不在运行就重开；半小时没动静的直播间清掉
   async maintain() {
     const now = Date.now();
     for (const r of this.rooms.values()) {
@@ -195,14 +199,24 @@ export class OpenHub extends EventEmitter {
         try { const st = await this.api.taskStatus(r.id, t); if (st !== 3) { await this.api.startTask(r.id, t); this.log(`[直播间] ${r.id} ${t} 任务状态 ${st}，已重开`); } r.tasks[t] = '运行中'; }
         catch (e) { r.tasks[t] = e.message; }
       }
-      try {
-        for (let page = 1; page <= 10; page++) {
-          const d = await this.api.failData(r.id, 'live_gift', page);
-          for (const row of d.data_list || []) { let items = []; try { items = JSON.parse(row.payload); } catch { /* 坏数据跳过 */ } if (Array.isArray(items)) this.accept(r.id, 'live_gift', items, 'fail'); }
-          if (!d.data_list?.length || page * 100 >= (d.total_count || 0)) break;
-        }
-      } catch (e) { this.log(e.message); }
     }
+  }
+  // 每 REFETCH_MS：有人在收的正式直播间，礼物查一次推送失败数据补回来（按 msg_id 去重，补到已经收过的不会重复记）。上一轮还没查完就不叠着查
+  async refetch() {
+    if (this.refetching) return;
+    this.refetching = true;
+    try {
+      for (const r of [...this.rooms.values()]) {
+        if (!r.real || !r.subs.size) continue;
+        try {
+          for (let page = 1; page <= 10; page++) {
+            const d = await this.api.failData(r.id, 'live_gift', page);
+            for (const row of d.data_list || []) { let items = []; try { items = JSON.parse(row.payload); } catch { /* 坏数据跳过 */ } if (Array.isArray(items)) this.accept(r.id, 'live_gift', items, 'fail'); }
+            if (!d.data_list?.length || page * 100 >= (d.total_count || 0)) break;
+          }
+        } catch (e) { this.log(e.message); }
+      }
+    } finally { this.refetching = false; }
   }
 
   // ---------- HTTP：/api/open/* ----------
@@ -249,7 +263,7 @@ export class OpenHub extends EventEmitter {
         const room = url.searchParams.get('room') || '';
         if (!this.checkTicket(room, url.searchParams.get('ticket'))) return json(403, { error: '凭证不对' }), true;
         if (!this.rank.ready) return json(503, { error: '总榜还没准备好' }), true;
-        const m = this.rank.snapshot(room);
+        const m = this.rank.snapshot(room, url.searchParams.get('scale') === String(SCALE) ? SCALE : 1);
         if (url.searchParams.get('ver') === m.ver) { res.writeHead(304, { 'Cache-Control': 'no-store' }); res.end(); return true; }
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Encoding': 'gzip', 'Cache-Control': 'no-store', 'X-Rank-Ver': m.ver });
         res.end(m.gz);
