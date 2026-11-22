@@ -2,7 +2,7 @@
 FROM node:20-alpine
 ENV TZ=Asia/Shanghai NODE_ENV=production
 WORKDIR /opt/application
-COPY package.json cloud.mjs run.sh boards.mjs medals.mjs rankops.mjs ./
+COPY package.json cloud.mjs run.sh boards.mjs medals.mjs rankops.mjs scale.mjs ./
 COPY node_modules ./node_modules
 COPY open/api.mjs open/hub.mjs open/sign.mjs open/rankstore.mjs ./open/
 RUN chmod a+x /opt/application/run.sh
