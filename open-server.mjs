@@ -24,12 +24,15 @@ const here = path.dirname(new URL(import.meta.url).pathname);
 const hub = new OpenHub({ ...loadOpenConfig(flag('open-config') || path.join(here, 'data', 'open.json')), log: (s) => console.log(new Date().toISOString().slice(11, 19), s) });
 
 const log = (s) => console.log(new Date().toISOString().slice(11, 19), s);
-/* 部署在抖音云：榜存云数据库（容器重新部署 / 重启不丢）；本地开发：存文件。SDK 只在云上要，本地不装依赖也能跑 */
-const store = hub.cloud ? new CloudStore((await import('@open-dy/node-server-sdk')).dySDK.database()) : new FileStore(flag('rank-file') || path.join(here, 'data', 'rank-global.json'));
+/* 榜和「历史首次」台账存哪：环境变量 CSJ_DB=cloud 时存抖音云云数据库（重新部署 / 重启不丢；要先在组件中心开通云数据库、
+   建好 csj_rank、csj_round、csj_first 三个集合），否则存容器里的文件（本地开发；云上在云数据库开通前也用它，重新部署会清空）。
+   云数据库是白名单开通，跟「是不是部署在抖音云」是两回事，所以单独一个开关。SDK 只在用云数据库时才加载 */
+const cloudDb = process.env.CSJ_DB === 'cloud' ? (await import('@open-dy/node-server-sdk')).dySDK.database() : null;
+const store = cloudDb ? new CloudStore(cloudDb) : new FileStore(flag('rank-file') || path.join(here, 'data', 'rank-global.json'));
 const rank = new GlobalRank({ store, log });
 await rank.init();
-/* 关注 / 第一次获得灯牌的「历史第一次」台账（open/first.mjs）：云上存云数据库 csj_first，本地存 data/first.json */
-hub.first = new FirstBook(hub.cloud ? new FirstCloudStore((await import('@open-dy/node-server-sdk')).dySDK.database()) : new FirstFileStore(flag('first-file') || path.join(here, 'data', 'first.json')), log);
+/* 关注 / 第一次获得灯牌的「历史第一次」台账（open/first.mjs）：CSJ_DB=cloud 时存云数据库 csj_first，否则存 data/first.json */
+hub.first = new FirstBook(cloudDb ? new FirstCloudStore(cloudDb) : new FirstFileStore(flag('first-file') || path.join(here, 'data', 'first.json')), log);
 await hub.first.init();
 for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => { hub.first.flush(); rank.flush().finally(() => process.exit(0)); });
 const json = (res, code, o) => { res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(o)); };
